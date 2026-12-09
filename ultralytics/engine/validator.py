@@ -218,7 +218,7 @@ class BaseValidator:
 
             # Loss
             with dt[2]:
-                if self.training:
+                if self.training and getattr(self.args, "val_loss", True):
                     self.loss += model.loss(batch, preds)[1]
 
             # Postprocess

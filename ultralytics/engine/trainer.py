@@ -125,6 +125,10 @@ class BaseTrainer:
         self.hub_session = overrides.pop("session", None)  # HUB
         self.args = get_cfg(cfg, overrides)
         self.check_resume(overrides)
+        if self.args.gpu_aug and not (os.getenv("PYTORCH_ALLOC_CONF") or os.getenv("PYTORCH_CUDA_ALLOC_CONF")):
+            # GPU augmentation allocates on a side stream too: expandable segments keep the two block pools from
+            # pinning ~16 GB reserved (inherited by the DDP workers, read at the first CUDA allocation)
+            os.environ["PYTORCH_ALLOC_CONF"] = "expandable_segments:True"
         self.device = select_device(self.args.device)
         # Update "-1" devices so post-training val does not repeat search
         self.args.device = os.getenv("CUDA_VISIBLE_DEVICES") if "cuda" in str(self.device) else str(self.device)
@@ -267,6 +271,8 @@ class BaseTrainer:
         """Build dataloaders and optimizer on correct rank process."""
         ckpt = self.setup_model()
         self.model = self.model.to(self.device)
+        if self.args.gpu_aug:  # GPU augmentation hands over channels_last batches; same math, faster convolutions
+            self.model = self.model.to(memory_format=torch.channels_last)
         self.set_model_attributes()
 
         # Compile model
@@ -596,12 +602,15 @@ class BaseTrainer:
 
         # Serialize ckpt to a byte buffer once (faster than repeated torch.save() calls)
         buffer = io.BytesIO()
+        ema = deepcopy(unwrap_model(self.ema.ema)).half()
+        if self.args.gpu_aug:  # trained channels_last; save the default layout (fuse_conv_and_bn views the weights)
+            ema = ema.to(memory_format=torch.contiguous_format)
         torch.save(
             {
                 "epoch": self.epoch,
                 "best_fitness": self.best_fitness,
                 "model": None,  # resume and final checkpoints derive from EMA
-                "ema": deepcopy(unwrap_model(self.ema.ema)).half(),
+                "ema": ema,
                 "updates": self.ema.updates,
                 "optimizer": convert_optimizer_state_dict_to_fp16(deepcopy(self.optimizer.state_dict())),
                 "scaler": self.scaler.state_dict(),
