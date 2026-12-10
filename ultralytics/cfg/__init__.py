@@ -239,8 +239,6 @@ CFG_BOOL_KEYS = frozenset(
         "nms",
         "profile",
         "end2end",
-        "gpu_aug",
-        "val_loss",
     }
 )
 

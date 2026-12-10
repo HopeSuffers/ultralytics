@@ -1,0 +1,27 @@
+# ultralytics-gpu-aug, AGPL-3.0 License (extends Ultralytics YOLO, https://ultralytics.com/license)
+
+[build-system]
+requires = ["setuptools>=70.0.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ultralytics-gpu-aug"
+version = "0.1.0"
+description = "GPU training augmentation for Ultralytics YOLO detection, as a custom trainer for stock Ultralytics"
+readme = "README.md"
+requires-python = ">=3.8"
+license = { text = "AGPL-3.0" }
+dependencies = [
+    "ultralytics==8.4.9", # the release whose CPU transforms the GPU pipeline reproduces bit for bit
+    "torch>=2.0.0", # Triton kernels (Linux + CUDA); elsewhere the PyTorch fallback runs
+]
+
+[project.optional-dependencies]
+test = ["pytest", "scipy"]
+
+[tool.setuptools]
+packages = ["gpu_aug"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+norecursedirs = [".git", "dist", "build", "scripts"]

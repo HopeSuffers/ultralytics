@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import math
-import os
 import random
 from copy import copy
 from typing import Any
@@ -16,7 +15,7 @@ from ultralytics.data import build_dataloader, build_yolo_dataset
 from ultralytics.engine.trainer import BaseTrainer
 from ultralytics.models import yolo
 from ultralytics.nn.tasks import DetectionModel
-from ultralytics.utils import DEFAULT_CFG, LOGGER, RANK, colorstr
+from ultralytics.utils import DEFAULT_CFG, LOGGER, RANK
 from ultralytics.utils.patches import override_configs
 from ultralytics.utils.plotting import plot_images, plot_labels
 from ultralytics.utils.torch_utils import torch_distributed_zero_first, unwrap_model
@@ -75,35 +74,7 @@ class DetectionTrainer(BaseTrainer):
             (Dataset): YOLO dataset object configured for the specified mode.
         """
         gs = max(int(unwrap_model(self.model).stride.max()), 32)
-        if mode == "train" and self.args.gpu_aug:
-            return self._build_gpu_aug_dataset(img_path, batch, gs)
         return build_yolo_dataset(self.args, img_path, batch, self.data, mode=mode, rect=mode == "val", stride=gs)
-
-    def _build_gpu_aug_dataset(self, img_path: str, batch: int | None, stride: int):
-        """Build the JPEG-bytes training dataset of the GPU augmentation pipeline (same labels as YOLODataset)."""
-        from ultralytics.data.gpu_augment import check_gpu_aug_args
-        from ultralytics.data.gpu_augment.loader import JpegBytesDataset
-
-        check_gpu_aug_args(self.args)
-        return JpegBytesDataset(
-            img_path=img_path,
-            imgsz=self.args.imgsz,
-            batch_size=batch,
-            augment=True,
-            hyp=self.args,
-            rect=False,
-            cache=None,  # decoded images live in the GPU ring buffer (JpegBytesDataset ignores cache)
-            single_cls=self.args.single_cls or False,
-            stride=stride,
-            pad=0.0,
-            prefix=colorstr("train: "),
-            task=self.args.task,
-            classes=self.args.classes,
-            data=self.data,
-            fraction=self.args.fraction,
-            # JPEG decode in the workers, bit-exact with the CPU pipeline; GPU_AUG_DECODE=gpu opts into nvJPEG
-            decode=os.environ.get("GPU_AUG_DECODE", "cpu"),
-        )
 
     def get_dataloader(self, dataset_path: str, batch_size: int = 16, rank: int = 0, mode: str = "train"):
         """Construct and return dataloader for the specified mode.
@@ -124,7 +95,7 @@ class DetectionTrainer(BaseTrainer):
         if getattr(dataset, "rect", False) and shuffle and not np.all(dataset.batch_shapes == dataset.batch_shapes[0]):
             LOGGER.warning("'rect=True' is incompatible with DataLoader shuffle, setting shuffle=False")
             shuffle = False
-        loader = build_dataloader(
+        return build_dataloader(
             dataset,
             batch=batch_size,
             workers=self.args.workers if mode == "train" else self.args.workers * 2,
@@ -132,15 +103,6 @@ class DetectionTrainer(BaseTrainer):
             rank=rank,
             drop_last=self.args.compile and mode == "train",
         )
-        if mode == "train" and self.args.gpu_aug:
-            from ultralytics.data.gpu_augment import GPUAugLoader, GPUAugment
-
-            ring = min(len(dataset), batch_size * 8, 1000)  # Ultralytics mosaic buffer (BaseDataset.max_buffer_length)
-            self.gpu_aug = GPUAugment(
-                self.args, self.args.imgsz, self.device, seed=self.args.seed, rank=RANK, ring_size=ring
-            )
-            loader = GPUAugLoader(loader, self.gpu_aug)
-        return loader
 
     def preprocess_batch(self, batch: dict) -> dict:
         """Preprocess a batch of images by scaling and converting to float.
@@ -151,8 +113,6 @@ class DetectionTrainer(BaseTrainer):
         Returns:
             (dict): Preprocessed batch with normalized images.
         """
-        if self.args.gpu_aug:  # GPUAugLoader batches are augmented, normalized, channels_last and on the device
-            return batch
         for k, v in batch.items():
             if isinstance(v, torch.Tensor):
                 batch[k] = v.to(self.device, non_blocking=self.device.type == "cuda")
@@ -175,12 +135,6 @@ class DetectionTrainer(BaseTrainer):
                 imgs = nn.functional.interpolate(imgs, size=ns, mode="bilinear", align_corners=False)
             batch["img"] = imgs
         return batch
-
-    def _close_dataloader_mosaic(self):
-        """Stop mosaic in the dataloader and, with GPU augmentation, switch the GPU pipeline to the no-mosaic path."""
-        super()._close_dataloader_mosaic()
-        if getattr(self, "gpu_aug", None) is not None:
-            self.gpu_aug.close_mosaic(hyp=copy(self.args))
 
     def set_model_attributes(self):
         """Set model attributes based on dataset information."""
