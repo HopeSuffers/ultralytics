@@ -14,7 +14,7 @@ JPEGs are decoded in the DataLoader workers with the CPU pipeline's own decoder 
 
 ``GPUAugLoader`` wraps the training ``InfiniteDataLoader``: a producer thread augments batch i+1 on a side CUDA stream
 while the trainer runs batch i (queue depth 2, CUDA event handoff, ``record_stream``), which is what makes the GPU
-pipeline cheaper than the CPU one.
+pipeline cheaper than the CPU one. Off CUDA (tests, CPU smoke runs) every batch runs serially on the calling thread.
 """
 
 from __future__ import annotations
@@ -32,6 +32,7 @@ import numpy as np
 import torch
 
 from ultralytics.utils import LOGGER
+from ultralytics.utils.torch_utils import TORCH_2_0
 
 from . import decode as decode_stage
 from . import flip_format, hsv, mixup, mosaic, perspective
@@ -61,6 +62,11 @@ def check_gpu_aug_args(args: SimpleNamespace) -> None:
             problems.append(f"{k}={get(k)} (only 0.0)")
     if get("rect", False):
         problems.append("rect=True (train rect disables mosaic; not supported)")
+    cache = get("cache", False)
+    if cache is True or str(cache).lower() == "ram":  # the CPU Mosaic then draws partners from the whole dataset
+        problems.append(f"cache={cache!r} (mosaic partners come from recently loaded images; use 'disk' or False)")
+    if not TORCH_2_0:  # Triton ships with torch 2.0+, and the torch fallback uses APIs older torch lacks
+        problems.append(f"torch=={torch.__version__} (2.0 or newer)")
     if getattr(args, "augmentations", None):
         problems.append("custom augmentations (Albumentations transforms) are not supported")
     if problems:
@@ -407,7 +413,15 @@ class GPUAugLoader:
         self.aug = aug
         self.depth = depth
         self.overlap = bool(int(os.environ.get("GPU_AUG_OVERLAP", 1))) if overlap is None else overlap
-        self.side = torch.cuda.Stream(aug.device)
+        self.cuda = aug.device.type == "cuda"
+        self.side = None
+        if self.cuda:
+            self.side = torch.cuda.Stream(aug.device)
+            self.side.wait_stream(torch.cuda.current_stream(aug.device))  # the ring was allocated on the current stream
+            if getattr(getattr(aug, "ring", None), "images", None) is not None:  # freeing it waits for side-stream work
+                aug.ring.images.record_stream(self.side)
+        else:  # CPU (tests, smoke runs): no streams, every batch on the calling thread
+            self.overlap = False
         self._producer: _Producer | None = None
         self.stats = dict(loader_wait_s=0.0, produce_s=0.0, queue_full_s=0.0, consumer_wait_s=0.0, batches=0)
 
@@ -432,7 +446,9 @@ class GPUAugLoader:
             self._producer = None
 
     def _produce(self, raw: dict[str, Any]):
-        """Augment ``raw`` on the side stream; returns the batch and the event that marks it ready."""
+        """Augment ``raw`` on the side stream; returns the batch and the event that marks it ready (None off CUDA)."""
+        if not self.cuda:
+            return self.aug(raw), None
         consumer = torch.cuda.default_stream(self.aug.device)  # the trainer runs on the default stream
         with torch.cuda.stream(self.side):
             out = self.aug(raw)
@@ -465,7 +481,8 @@ class GPUAugLoader:
                     out, ev = self._produce(next(it))
                 self.stats["consumer_wait_s"] += time.perf_counter() - t0
                 self.stats["batches"] += 1
-                torch.cuda.current_stream(self.aug.device).wait_event(ev)
+                if ev is not None:
+                    torch.cuda.current_stream(self.aug.device).wait_event(ev)
                 yield out
         finally:
             self._stop()

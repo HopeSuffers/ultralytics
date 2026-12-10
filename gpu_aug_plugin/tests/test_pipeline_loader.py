@@ -109,6 +109,13 @@ def test_loader_early_break_stops_the_producer():
     assert gl._producer is None and not producer.thread.is_alive()
 
 
+def test_loader_runs_serially_off_cuda():
+    aug = _SlowAug("cpu")
+    gl = _wrap(_FakeLoader(5), aug)  # overlap requested by default, but there are no streams off CUDA
+    assert [b["i"] for b in gl] == [0, 1, 2, 3, 4]
+    assert gl._producer is None and len(aug.threads) == 1
+
+
 def _args(**kw):
     base = dict(task="detect", mosaic=1.0, cutmix=0.0, flipud=0.0, bgr=0.0, multi_scale=0.0, rect=False,
                 augmentations=None)
@@ -121,8 +128,9 @@ def test_check_args_accepts_reference_and_refuses_unsupported():
 
     check_gpu_aug_args(_args())
     check_gpu_aug_args(_args(mosaic=0.0))
+    check_gpu_aug_args(_args(cache="disk"))  # keeps the recent-image mosaic buffer
     for bad in (dict(mosaic=0.5), dict(cutmix=0.1), dict(flipud=0.5), dict(bgr=0.1), dict(multi_scale=0.5),
-                dict(rect=True), dict(task="segment"), dict(augmentations=["x"])):
+                dict(rect=True), dict(task="segment"), dict(augmentations=["x"]), dict(cache="ram"), dict(cache=True)):
         with pytest.raises(ValueError, match="GPU augmentation does not support"):
             check_gpu_aug_args(_args(**bad))
 
