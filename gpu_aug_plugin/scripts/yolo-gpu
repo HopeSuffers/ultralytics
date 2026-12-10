@@ -1,0 +1,61 @@
+#!/usr/bin/env bash
+# yolo-gpu: start a YOLO training with stock Ultralytics and the GPU augmentation package (gpu_aug).
+#
+#   yolo-gpu train cfg=<file>.yaml [key=value ...]     train (pre-flight checks first)
+#   yolo-gpu check cfg=<file>.yaml [key=value ...]     only the pre-flight checks
+#
+# - Runs `python -m gpu_aug` with this package's source folder first on PYTHONPATH, so the package needs no install;
+#   Ultralytics itself is whatever `import ultralytics` finds (it must be the pinned stock release, checked).
+# - cfg=<file>.yaml: a bare file name is looked up in YOLO_GPU_CFG_DIR first (when set), then in the current
+#   directory; a path (./x.yaml, /abs/x.yaml) is used as given.
+# - Trains from YOLO_GPU_WORKDIR (default: the current directory), exactly like `yolo train` there: relative model
+#   paths resolve there and runs go to the Ultralytics runs_dir setting + /detect/<project>/<name>.
+# - The cfg may keep the package's keys (gpu_aug: True, val_loss, gpu_aug_decode); stock `yolo` refuses them.
+#
+# Environment:
+#   YOLO_GPU_PYTHON    Python interpreter (default: python3)
+#   YOLO_GPU_WORKDIR   training working directory (default: the current directory)
+#   YOLO_GPU_CFG_DIR   folder of training cfgs that bare cfg names refer to (optional)
+#   YOLO_GPU_DEPS      extra folder put on PYTHONPATH after the package, e.g. a numpy-2 compatible scipy (optional)
+set -euo pipefail
+
+PKG="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.." && pwd)"
+PYTHON="${YOLO_GPU_PYTHON:-python3}"
+WORKDIR="${YOLO_GPU_WORKDIR:-$PWD}"
+CFG_DIR="${YOLO_GPU_CFG_DIR:-}"
+DEPS="${YOLO_GPU_DEPS:-}"
+
+usage() {
+  echo "usage: yolo-gpu train|check cfg=<file>.yaml [key=value ...]" >&2
+  if [ -n "$CFG_DIR" ]; then
+    echo "cfgs in $CFG_DIR: $(ls "$CFG_DIR"/*.yaml 2>/dev/null | xargs -n1 basename | tr '\n' ' ')" >&2
+  fi
+  exit 1
+}
+[ $# -ge 2 ] || usage
+case "$1" in train | check) ;; *) usage ;; esac
+
+args=()
+cfg=""
+for a in "$@"; do
+  if [[ $a == cfg=* ]]; then
+    c="${a#cfg=}"
+    c="${c/#\~/$HOME}"
+    if [[ $c != */* && -n "$CFG_DIR" && -f "$CFG_DIR/$c" ]]; then
+      cfg="$(readlink -f "$CFG_DIR/$c")"  # a bare name means the cfg folder's file, even if a same-named one is here
+    elif [ -f "$c" ]; then
+      cfg="$(readlink -f "$c")"
+    else
+      echo "yolo-gpu: cfg '$c' not found in $(pwd)${CFG_DIR:+ or in $CFG_DIR}" >&2
+      usage
+    fi
+    a="cfg=$cfg"
+  fi
+  args+=("$a")
+done
+[ -n "$cfg" ] || usage
+cd "$WORKDIR"
+
+export PYTHONPATH="$PKG${DEPS:+:$DEPS}${PYTHONPATH:+:$PYTHONPATH}"
+echo "  workdir     $WORKDIR"
+exec "$PYTHON" -m gpu_aug "${args[@]}"
